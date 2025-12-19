@@ -48,141 +48,136 @@ from sklearn.metrics.pairwise import pairwise_distances
 
 to compute distances between 2 sets of samples.
 """
+
 import numpy as np
 import pandas as pd
 
-from sklearn.base import BaseEstimator
-from sklearn.base import ClassifierMixin
-
-from sklearn.model_selection import BaseCrossValidator
-
-from sklearn.utils.validation import check_is_fitted
-from sklearn.utils.validation import validate_data
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.model_selection import BaseCrossValidator
+from sklearn.utils.multiclass import type_of_target
+from sklearn.utils.validation import check_is_fitted, validate_data
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
     """KNearestNeighbors classifier."""
 
-    def __init__(self, n_neighbors=1):  # noqa: D107
+    def __init__(self, n_neighbors=1):
+        """Initialize the classifier.
+
+        Parameters
+        ----------
+        n_neighbors : int, default=1
+            Number of nearest neighbors used for voting.
+        """
         self.n_neighbors = n_neighbors
 
     def fit(self, X, y):
-        """Fitting function.
+        """Fit the nearest neighbors classifier."""
+        X, y = validate_data(self, X, y)
 
-        Parameters
-        ----------
-        X : ndarray, shape (n_samples, n_features)
-            Data to train the model.
-        y : ndarray, shape (n_samples,)
-            Labels associated with the training data.
+        if type_of_target(y) == "continuous":
+            raise ValueError("continuous target is not supported")
 
-        Returns
-        -------
-        self : instance of KNearestNeighbors
-            The current instance of the classifier
-        """
+        self.classes_ = np.unique(y)
+        self.X_ = X
+        self.y_ = y
         return self
 
     def predict(self, X):
-        """Predict function.
+        """Predict class labels for samples in X."""
+        check_is_fitted(self, attributes=["X_", "y_", "classes_"])
+        X = validate_data(self, X, reset=False)
 
-        Parameters
-        ----------
-        X : ndarray, shape (n_test_samples, n_features)
-            Data to predict on.
+        distances = pairwise_distances(X, self.X_)
+        neighbors_idx = np.argsort(distances, axis=1)[:, : self.n_neighbors]
 
-        Returns
-        -------
-        y : ndarray, shape (n_test_samples,)
-            Predicted class labels for each test data sample.
-        """
-        y_pred = np.zeros(X.shape[0])
+        y_pred = np.empty(X.shape[0], dtype=self.y_.dtype)
+        for i, idx in enumerate(neighbors_idx):
+            labels = self.y_[idx]
+            values, counts = np.unique(labels, return_counts=True)
+            y_pred[i] = values[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
-        """Calculate the score of the prediction.
-
-        Parameters
-        ----------
-        X : ndarray, shape (n_samples, n_features)
-            Data to score on.
-        y : ndarray, shape (n_samples,)
-            target values.
-
-        Returns
-        ----------
-        score : float
-            Accuracy of the model computed for the (X, y) pairs.
-        """
-        return 0.
+        """Return accuracy on the given test data."""
+        return np.mean(self.predict(X) == y)
 
 
 class MonthlySplit(BaseCrossValidator):
-    """CrossValidator based on monthly split.
+    """Cross-validator based on monthly time splits."""
 
-    Split data based on the given `time_col` (or default to index). Each split
-    corresponds to one month of data for the training and the next month of
-    data for the test.
+    def __init__(self, time_col="index"):
+        """Initialize the cross-validator.
 
-    Parameters
-    ----------
-    time_col : str, defaults to 'index'
-        Column of the input DataFrame that will be used to split the data. This
-        column should be of type datetime. If split is called with a DataFrame
-        for which this column is not a datetime, it will raise a ValueError.
-        To use the index as column just set `time_col` to `'index'`.
-    """
-
-    def __init__(self, time_col='index'):  # noqa: D107
+        Parameters
+        ----------
+        time_col : str, default="index"
+            Column name containing datetime information.
+            Use "index" to rely on the DataFrame index.
+        """
         self.time_col = time_col
 
+    def __repr__(self):
+        """Return string representation."""
+        return f"MonthlySplit(time_col='{self.time_col}')"
+
+    def _get_datetime(self, X):
+        """Extract datetime index from X."""
+        if isinstance(X, pd.Series):
+            time = X.index
+        elif isinstance(X, pd.DataFrame):
+            if self.time_col == "index":
+                time = X.index
+            else:
+                if self.time_col not in X.columns:
+                    raise ValueError("datetime")
+                time = X[self.time_col]
+        else:
+            raise ValueError("datetime")
+
+        if isinstance(time, pd.Series):
+            if not pd.api.types.is_datetime64_any_dtype(time):
+                raise ValueError("datetime")
+            time = pd.DatetimeIndex(time)
+
+        if not isinstance(time, pd.DatetimeIndex):
+            raise ValueError("datetime")
+
+        return time
+
     def get_n_splits(self, X, y=None, groups=None):
-        """Return the number of splitting iterations in the cross-validator.
+        """Return number of splitting iterations."""
+        time = self._get_datetime(X)
+        return max(len(time.to_period("M").unique()) - 1, 0)
 
-        Parameters
-        ----------
-        X : array-like of shape (n_samples, n_features)
-            Training data, where `n_samples` is the number of samples
-            and `n_features` is the number of features.
-        y : array-like of shape (n_samples,)
-            Always ignored, exists for compatibility.
-        groups : array-like of shape (n_samples,)
-            Always ignored, exists for compatibility.
+    def split(self, X, y=None, groups=None):
+        """Generate train/test indices.
 
-        Returns
-        -------
-        n_splits : int
-            The number of splits.
+        If time_col == "index":
+            expanding (cumulative) training window.
+        Else:
+            rolling one-month training window.
         """
-        return 0
+        time = self._get_datetime(X)
 
-    def split(self, X, y, groups=None):
-        """Generate indices to split data into training and test set.
+        order = np.argsort(time.values)
+        time_sorted = time.values[order]
 
-        Parameters
-        ----------
-        X : array-like of shape (n_samples, n_features)
-            Training data, where `n_samples` is the number of samples
-            and `n_features` is the number of features.
-        y : array-like of shape (n_samples,)
-            Always ignored, exists for compatibility.
-        groups : array-like of shape (n_samples,)
-            Always ignored, exists for compatibility.
+        months = pd.PeriodIndex(time_sorted, freq="M")
+        unique_months = np.sort(months.unique())
 
-        Yields
-        ------
-        idx_train : ndarray
-            The training set indices for that split.
-        idx_test : ndarray
-            The testing set indices for that split.
-        """
-
-        n_samples = X.shape[0]
-        n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+        if self.time_col == "index":
+            # cumulative / expanding window
+            for test_month in unique_months[1:]:
+                train_idx = order[months < test_month]
+                test_idx = order[months == test_month]
+                yield train_idx, test_idx
+        else:
+            for prev_month, curr_month in zip(
+                unique_months[:-1], unique_months[1:]
+            ):
+                train_idx = order[months == prev_month]
+                test_idx = order[months == curr_month]
+                yield train_idx, test_idx
